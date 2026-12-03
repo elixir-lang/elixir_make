@@ -3,6 +3,8 @@ defmodule ElixirMake.Downloader.Httpc do
 
   @behaviour ElixirMake.Downloader
 
+  @default_pqc_groups [:x25519mlkem768]
+
   @impl ElixirMake.Downloader
   def download(url) do
     url_charlist = String.to_charlist(url)
@@ -25,6 +27,8 @@ defmodule ElixirMake.Downloader.Httpc do
       :httpc.set_options([{:https_proxy, {{String.to_charlist(host), port}, []}}])
     end
 
+    {:ok, pqc_options} = pqc_ssl_options(:prefer, @default_pqc_groups, tls_capabilities())
+
     # https://erlef.github.io/security-wg/secure_coding_and_deployment_hardening/inets
     # TODO: This may no longer be necessary from Erlang/OTP 25.0 or later.
     https_options = [
@@ -34,7 +38,7 @@ defmodule ElixirMake.Downloader.Httpc do
           customize_hostname_check: [
             match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
           ]
-        ] ++ cacerts_options()
+        ] ++ cacerts_options() ++ pqc_options
     ]
 
     options = [body_format: :binary, max_header_size: 65_536]
@@ -45,6 +49,31 @@ defmodule ElixirMake.Downloader.Httpc do
 
       other ->
         {:error, "couldn't fetch NIF from #{url}: #{inspect(other)}"}
+    end
+  end
+
+  @doc false
+  def tls_capabilities do
+    # Mix may prune :ssl from the code path, plain http downloads still work then
+    if Code.ensure_loaded?(:ssl) do
+      %{
+        available: :ssl.groups(),
+        default: :ssl.groups(:default),
+        tls13: :"tlsv1.3" in Keyword.get(:ssl.versions(), :supported, [])
+      }
+    else
+      %{available: [], default: [], tls13: false}
+    end
+  end
+
+  @doc false
+  def pqc_ssl_options(:prefer, groups, %{available: available, default: default, tls13: tls13?}) do
+    case Enum.filter(groups, &(&1 in available)) do
+      supported when supported != [] and tls13? ->
+        {:ok, [supported_groups: supported ++ (default -- supported)]}
+
+      _ ->
+        {:ok, []}
     end
   end
 
