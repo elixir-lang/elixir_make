@@ -40,6 +40,8 @@ defmodule ElixirMake.Downloader.HttpcTest do
     tls13: true
   }
 
+  @pqc_server [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768]]
+
   setup do
     on_exit(&clear_pqc_config/0)
     clear_pqc_config()
@@ -138,19 +140,6 @@ defmodule ElixirMake.Downloader.HttpcTest do
       capabilities = %{@hybrid_last | tls13: false}
       assert Httpc.pqc_ssl_options(:prefer, [:x25519mlkem768], capabilities) == {:ok, []}
     end
-
-    test "follows what the ssl application of this Erlang/OTP supports" do
-      capabilities = Httpc.tls_capabilities()
-      assert :x25519 in capabilities.available
-
-      assert {:ok, options} = Httpc.pqc_ssl_options(:prefer, [:x25519mlkem768], capabilities)
-
-      if :x25519mlkem768 in capabilities.available do
-        assert [:x25519mlkem768 | _] = options[:supported_groups]
-      else
-        assert options == []
-      end
-    end
   end
 
   describe "pqc_ssl_options/3 with :only" do
@@ -187,90 +176,148 @@ defmodule ElixirMake.Downloader.HttpcTest do
     end
   end
 
-  describe "download/1 with ELIXIR_MAKE_PQC=only" do
-    test "refuses plain http" do
-      System.put_env("ELIXIR_MAKE_PQC", "only")
-
-      assert {:error, message} = Httpc.download("http://localhost:1/my_app-nif.tar.gz")
-      assert message =~ "post-quantum TLS is required (pqc: :only)"
-    end
-  end
-
-  describe "TLS handshakes" do
-    @describetag :pqc
+  describe "download/1" do
+    @describetag :capture_log
 
     setup do
       conf = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+      localhost = {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost"]}
 
-      %{server_config: server_config} =
+      %{server_config: server_config, client_config: client_config} =
         :public_key.pkix_test_data(%{
-          server_chain: %{root: conf, intermediates: [], peer: conf},
+          server_chain: %{root: conf, intermediates: [], peer: [extensions: [localhost]] ++ conf},
           client_chain: %{root: conf, intermediates: [], peer: conf}
         })
+
+      cacerts =
+        Path.join(System.tmp_dir!(), "elixir_make_#{System.unique_integer([:positive])}.pem")
+
+      pem = for der <- client_config[:cacerts], do: {:Certificate, der, :not_encrypted}
+      File.write!(cacerts, :public_key.pem_encode(pem))
+      System.put_env("HEX_CACERTS_PATH", cacerts)
+
+      on_exit(fn ->
+        System.delete_env("HEX_CACERTS_PATH")
+        File.rm!(cacerts)
+      end)
 
       %{cert: Keyword.take(server_config, [:cert, :key])}
     end
 
-    test "only never falls back to classical key exchange or TLS 1.2", %{cert: cert} do
-      {:ok, only} = Httpc.pqc_ssl_options(:only, [:x25519mlkem768], Httpc.tls_capabilities())
+    test "prefer and off download from classical and TLS 1.2 servers", context do
+      for mode <- ["prefer", "off"],
+          tls_options <- [[supported_groups: [:x25519]], [versions: [:"tlsv1.2"]]] do
+        System.put_env("ELIXIR_MAKE_PQC", mode)
+        url = https_server(context, tls_options, %{"/nif" => ok("nif")})
+        assert Httpc.download(url <> "/nif") == {:ok, "nif"}
+      end
+    end
 
-      for server <- [
-            [versions: [:"tlsv1.3"], supported_groups: [:x25519, :secp256r1]],
-            [versions: [:"tlsv1.3", :"tlsv1.2"], supported_groups: [:x25519]],
+    @tag :pqc
+    test "prefer downloads from post-quantum servers", context do
+      url = https_server(context, @pqc_server, %{"/nif" => ok("nif")})
+      assert Httpc.download(url <> "/nif") == {:ok, "nif"}
+    end
+
+    @tag :pqc
+    test "only downloads with post-quantum key exchange", context do
+      System.put_env("ELIXIR_MAKE_PQC", "only")
+      tls_options = [supported_groups: [:x25519, :x25519mlkem768]]
+      url = https_server(context, tls_options, %{"/nif" => ok("nif")})
+
+      assert Httpc.download(url <> "/nif") == {:ok, "nif"}
+    end
+
+    @tag :pqc
+    test "only never falls back to classical key exchange or TLS 1.2", context do
+      System.put_env("ELIXIR_MAKE_PQC", "only")
+
+      for tls_options <- [
+            [supported_groups: [:x25519, :secp256r1]],
             [versions: [:"tlsv1.2"]],
             [versions: [:"tlsv1.3"], supported_groups: [:secp384r1mlkem1024]]
           ] do
-        assert {:error, {:tls_alert, _}} = handshake(only, server ++ cert)
+        url = https_server(context, tls_options, %{"/nif" => ok("nif")})
+
+        assert {:error, message} = Httpc.download(url <> "/nif")
+        assert message =~ "the server must support one of [:x25519mlkem768]"
       end
-
-      server = [
-        versions: [:"tlsv1.3", :"tlsv1.2"],
-        supported_groups: [:x25519, :x25519mlkem768]
-      ]
-
-      assert handshake(only, server ++ cert) == {:ok, :"tlsv1.3"}
     end
 
-    # Each server accepts one group, so a successful handshake used that group
-    test "prefer reaches post-quantum and classical servers", %{cert: cert} do
-      {:ok, prefer} =
-        Httpc.pqc_ssl_options(:prefer, [:x25519mlkem768], Httpc.tls_capabilities())
+    @tag :pqc
+    test "only follows redirects to https URLs only", context do
+      System.put_env("ELIXIR_MAKE_PQC", "only")
+      classical = https_server(context, [supported_groups: [:x25519]], %{"/nif" => ok("nif")})
 
-      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768]]
-      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3"}
+      url =
+        https_server(context, @pqc_server, %{
+          "/nif" => ok("nif"),
+          "/relative" => redirect("/nif"),
+          "/loop" => redirect("/loop"),
+          "/http" => redirect("http://localhost/nif"),
+          "/classical" => redirect(classical <> "/nif")
+        })
 
-      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519]]
-      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3"}
+      assert Httpc.download(url <> "/relative") == {:ok, "nif"}
 
-      assert handshake(prefer, [versions: [:"tlsv1.2"]] ++ cert) == {:ok, :"tlsv1.2"}
+      assert {:error, message} = Httpc.download(url <> "/loop")
+      assert message =~ "couldn't fetch NIF from #{url}/loop: {:ok, {{"
+      assert message =~ ", 302, "
+
+      for http_url <- ["http://localhost/nif", url <> "/http"] do
+        assert {:error, "refusing to fetch NIF from http://localhost/nif: " <> _} =
+                 Httpc.download(http_url)
+      end
+
+      assert {:error, message} = Httpc.download(url <> "/classical")
+      assert message =~ "couldn't fetch NIF from #{classical}/nif"
+    end
+
+    @tag :pqc
+    test "only never reuses a connection opened with other TLS options", context do
+      url = https_server(context, [supported_groups: [:x25519]], %{"/nif" => ok("nif")})
+      assert Httpc.download(url <> "/nif") == {:ok, "nif"}
+
+      System.put_env("ELIXIR_MAKE_PQC", "only")
+      assert {:error, "couldn't fetch NIF from " <> _} = Httpc.download(url <> "/nif")
     end
   end
 
-  defp handshake(client_options, server_options) do
-    {:ok, listen} = :ssl.listen(0, [active: false, log_level: :none] ++ server_options)
-    {:ok, {_, port}} = :ssl.sockname(listen)
+  defp https_server(%{cert: cert}, tls_options, routes) do
+    options = [:binary, packet: :line, active: false, log_level: :none] ++ cert ++ tls_options
+    {:ok, listen} = :ssl.listen(0, options)
+    {:ok, {_address, port}} = :ssl.sockname(listen)
+    spawn_link(fn -> accept(listen, routes) end)
+    "https://localhost:#{port}"
+  end
 
-    server =
-      Task.async(fn ->
-        {:ok, socket} = :ssl.transport_accept(listen, 5000)
-        :ssl.handshake(socket, 5000)
+  defp accept(listen, routes) do
+    with {:ok, socket} <- :ssl.transport_accept(listen) do
+      spawn_link(fn ->
+        with {:ok, socket} <- :ssl.handshake(socket, 5000), do: serve(socket, routes)
       end)
 
-    client_options = [active: false, verify: :verify_none, log_level: :none] ++ client_options
+      accept(listen, routes)
+    end
+  end
 
-    result =
-      case :ssl.connect(~c"localhost", port, client_options, 5000) do
-        {:ok, socket} ->
-          {:ok, [protocol: protocol]} = :ssl.connection_information(socket, [:protocol])
-          :ssl.close(socket)
-          {:ok, protocol}
+  # Keeps the connection alive, like most servers do
+  defp serve(socket, routes) do
+    with {:ok, "GET " <> request} <- :ssl.recv(socket, 0) do
+      [path | _] = String.split(request, " ")
+      skip_headers(socket)
+      :ssl.send(socket, Map.fetch!(routes, path))
+      serve(socket, routes)
+    end
+  end
 
-        error ->
-          error
-      end
+  defp skip_headers(socket) do
+    with {:ok, line} when line != "\r\n" <- :ssl.recv(socket, 0), do: skip_headers(socket)
+  end
 
-    Task.await(server)
-    :ssl.close(listen)
-    result
+  defp ok(body), do: "HTTP/1.1 200 OK\r\ncontent-length: #{byte_size(body)}\r\n\r\n" <> body
+
+  defp redirect(location) do
+    "HTTP/1.1 302 Found\r\nlocation: #{location}\r\ncontent-length: 0\r\n\r\n"
   end
 end
