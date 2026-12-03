@@ -11,7 +11,7 @@ defmodule ElixirMake.Mixfile do
       package: package(),
       docs: docs(),
       deps: deps(),
-      elixirc_options: [no_warn_undefined: [Mix, :crypto, :ssl, :public_key, :httpc]],
+      elixirc_options: [no_warn_undefined: [Mix, :crypto, :ssl, :public_key, :httpc, :inets]],
       test_ignore_filters: [~r|^test\/fixtures\/|]
     ]
   end

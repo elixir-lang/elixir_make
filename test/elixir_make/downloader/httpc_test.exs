@@ -43,11 +43,73 @@ defmodule ElixirMake.Downloader.HttpcTest do
   setup_all do
     # Mix prunes the code paths of applications elixir_make does not depend on
     if function_exported?(Mix, :ensure_application!, 1) do
-      apply(Mix, :ensure_application!, [:ssl])
+      Enum.each([:inets, :ssl], &apply(Mix, :ensure_application!, [&1]))
     end
 
     {:ok, _} = Application.ensure_all_started(:ssl)
     :ok
+  end
+
+  setup do
+    on_exit(&clear_pqc_config/0)
+    clear_pqc_config()
+  end
+
+  defp clear_pqc_config do
+    System.delete_env("ELIXIR_MAKE_PQC")
+    System.delete_env("ELIXIR_MAKE_PQC_GROUPS")
+    Application.delete_env(:elixir_make, :pqc)
+    Application.delete_env(:elixir_make, :pqc_groups)
+  end
+
+  describe "pqc_config/0" do
+    test "prefers x25519mlkem768 by default" do
+      assert Httpc.pqc_config() == {:ok, :prefer, [:x25519mlkem768]}
+    end
+
+    test "reads the application configuration" do
+      Application.put_env(:elixir_make, :pqc, :only)
+      Application.put_env(:elixir_make, :pqc_groups, [:secp384r1mlkem1024, :x25519mlkem768])
+
+      assert Httpc.pqc_config() == {:ok, :only, [:secp384r1mlkem1024, :x25519mlkem768]}
+    end
+
+    test "gives the environment variables precedence" do
+      Application.put_env(:elixir_make, :pqc, :only)
+      Application.put_env(:elixir_make, :pqc_groups, [:mlkem1024])
+      System.put_env("ELIXIR_MAKE_PQC", "off")
+      System.put_env("ELIXIR_MAKE_PQC_GROUPS", " SECP384R1MLKEM1024, x25519mlkem768,")
+
+      assert Httpc.pqc_config() == {:ok, :off, [:secp384r1mlkem1024, :x25519mlkem768]}
+    end
+
+    test "treats empty environment variables as unset" do
+      System.put_env("ELIXIR_MAKE_PQC", "")
+      System.put_env("ELIXIR_MAKE_PQC_GROUPS", "")
+
+      assert Httpc.pqc_config() == {:ok, :prefer, [:x25519mlkem768]}
+    end
+
+    test "rejects unknown modes instead of falling back" do
+      System.put_env("ELIXIR_MAKE_PQC", "onyl")
+      assert {:error, "invalid post-quantum TLS mode \"onyl\"" <> _} = Httpc.pqc_config()
+
+      System.delete_env("ELIXIR_MAKE_PQC")
+      Application.put_env(:elixir_make, :pqc, true)
+      assert {:error, "invalid post-quantum TLS mode true" <> _} = Httpc.pqc_config()
+    end
+
+    test "rejects groups that are not post-quantum" do
+      System.put_env("ELIXIR_MAKE_PQC_GROUPS", "x25519mlkem768,x25519")
+      assert {:error, "invalid post-quantum TLS groups" <> _} = Httpc.pqc_config()
+
+      System.put_env("ELIXIR_MAKE_PQC_GROUPS", ",")
+      assert {:error, "invalid post-quantum TLS groups []" <> _} = Httpc.pqc_config()
+
+      System.delete_env("ELIXIR_MAKE_PQC_GROUPS")
+      Application.put_env(:elixir_make, :pqc_groups, :x25519mlkem768)
+      assert {:error, "invalid post-quantum TLS groups" <> _} = Httpc.pqc_config()
+    end
   end
 
   describe "pqc_ssl_options/3 with :prefer" do
@@ -84,6 +146,49 @@ defmodule ElixirMake.Downloader.HttpcTest do
       else
         assert options == []
       end
+    end
+  end
+
+  describe "pqc_ssl_options/3 with :only" do
+    test "allows only TLS 1.3 with the supported post-quantum groups" do
+      for capabilities <- [@hybrid_last, @hybrid_first, %{@hybrid_last | tls13: false}] do
+        assert Httpc.pqc_ssl_options(:only, [:x25519mlkem768], capabilities) ==
+                 {:ok, [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768]]}
+      end
+    end
+
+    test "keeps the configured order and drops unsupported groups" do
+      groups = [:secp384r1mlkem1024, :x25519mlkem768]
+
+      assert Httpc.pqc_ssl_options(:only, groups, @hybrid_last) ==
+               {:ok, [versions: [:"tlsv1.3"], supported_groups: groups]}
+
+      assert Httpc.pqc_ssl_options(:only, [:mlkem1024 | groups], @plain_mlkem_only) ==
+               {:ok, [versions: [:"tlsv1.3"], supported_groups: [:mlkem1024]]}
+    end
+
+    test "fails when none of the groups is supported" do
+      for capabilities <- [@no_mlkem, @plain_mlkem_only] do
+        assert {:error, message} = Httpc.pqc_ssl_options(:only, [:x25519mlkem768], capabilities)
+        assert message =~ "Erlang/OTP 28.3+ with crypto linked against OpenSSL 3.5+"
+      end
+    end
+  end
+
+  describe "pqc_ssl_options/3 with :off" do
+    test "never changes the TLS options" do
+      for capabilities <- [@no_mlkem, @plain_mlkem_only, @hybrid_last, @hybrid_first] do
+        assert Httpc.pqc_ssl_options(:off, [:x25519mlkem768], capabilities) == {:ok, []}
+      end
+    end
+  end
+
+  describe "download/1 with ELIXIR_MAKE_PQC=only" do
+    test "refuses plain http" do
+      System.put_env("ELIXIR_MAKE_PQC", "only")
+
+      assert {:error, message} = Httpc.download("http://localhost:1/my_app-nif.tar.gz")
+      assert message =~ "post-quantum TLS is required (pqc: :only)"
     end
   end
 end
