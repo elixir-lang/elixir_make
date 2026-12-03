@@ -12,7 +12,6 @@ defmodule ElixirMake.Downloader.Httpc do
     :mlkem768,
     :mlkem1024
   ]
-  @default_pqc_groups [:x25519mlkem768]
   @pqc_only_profile :elixir_make_pqc_only
   @redirect_statuses [301, 302, 303, 307, 308]
   @max_redirects 4
@@ -24,8 +23,9 @@ defmodule ElixirMake.Downloader.Httpc do
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:public_key)
 
-    with {:ok, mode, groups} <- pqc_config(),
-         {:ok, pqc_options} <- pqc_ssl_options(mode, groups, tls_capabilities()) do
+    {mode, groups} = pqc_config()
+
+    with {:ok, pqc_options} <- pqc_ssl_options(mode, groups, tls_capabilities()) do
       profile = httpc_profile(mode)
       set_proxies(profile)
 
@@ -45,51 +45,53 @@ defmodule ElixirMake.Downloader.Httpc do
 
   @doc false
   def pqc_config do
-    with {:ok, mode} <- pqc_mode(),
-         {:ok, groups} <- pqc_groups() do
-      {:ok, mode, groups}
+    config = Application.get_env(:elixir_make, :pqc, [])
+
+    with true <- Keyword.keyword?(config),
+         {:ok, config} <- Keyword.validate(config, mode: :prefer, groups: [:x25519mlkem768]) do
+      {pqc_mode(config[:mode]), pqc_groups(config[:groups])}
+    else
+      _ ->
+        Mix.raise(
+          "Expected config :elixir_make, :pqc to be a keyword list with :mode and :groups, " <>
+            "got: #{inspect(config)}"
+        )
     end
   end
 
-  defp pqc_mode do
+  defp pqc_mode(configured) do
     mode =
       case get_env("ELIXIR_MAKE_PQC") do
-        nil -> Application.get_env(:elixir_make, :pqc, :prefer)
-        name -> find_by_name(@pqc_modes, name)
+        nil -> configured
+        mode -> String.to_atom(mode)
       end
 
     if mode in @pqc_modes do
-      {:ok, mode}
+      mode
     else
-      {:error,
-       "invalid post-quantum TLS mode #{inspect(mode)}, expected one of: prefer, only, off"}
+      Mix.raise(
+        "Expected :mode in config :elixir_make, :pqc or ELIXIR_MAKE_PQC to be " <>
+          ":prefer, :only or :off, got: #{inspect(mode)}"
+      )
     end
   end
 
-  defp pqc_groups do
+  defp pqc_groups(configured) do
     groups =
       case get_env("ELIXIR_MAKE_PQC_GROUPS") do
-        nil ->
-          Application.get_env(:elixir_make, :pqc_groups, @default_pqc_groups)
-
-        names ->
-          for name <- String.split(names, ","), name = String.trim(name), name != "" do
-            find_by_name(@pqc_groups, name)
-          end
+        nil -> configured
+        groups -> for group <- String.split(groups, ","), do: String.to_atom(String.trim(group))
       end
 
     if is_list(groups) and groups != [] and Enum.all?(groups, &(&1 in @pqc_groups)) do
-      {:ok, Enum.uniq(groups)}
+      groups
     else
-      {:error,
-       "invalid post-quantum TLS groups #{inspect(groups)}, expected a non-empty list of: " <>
-         Enum.join(@pqc_groups, ", ")}
+      Mix.raise(
+        "Expected :groups in config :elixir_make, :pqc or ELIXIR_MAKE_PQC_GROUPS to be " <>
+          "a non-empty list of #{Enum.map_join(@pqc_groups, ", ", &inspect/1)}, " <>
+          "got: #{inspect(groups)}"
+      )
     end
-  end
-
-  defp find_by_name(atoms, name) do
-    name = String.downcase(name)
-    Enum.find(atoms, name, &(Atom.to_string(&1) == name))
   end
 
   @doc false

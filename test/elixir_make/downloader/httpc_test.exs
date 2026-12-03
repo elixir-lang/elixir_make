@@ -49,56 +49,70 @@ defmodule ElixirMake.Downloader.HttpcTest do
     System.delete_env("ELIXIR_MAKE_PQC")
     System.delete_env("ELIXIR_MAKE_PQC_GROUPS")
     Application.delete_env(:elixir_make, :pqc)
-    Application.delete_env(:elixir_make, :pqc_groups)
   end
 
   describe "pqc_config/0" do
     test "prefers x25519mlkem768 by default" do
-      assert Httpc.pqc_config() == {:ok, :prefer, [:x25519mlkem768]}
+      assert Httpc.pqc_config() == {:prefer, [:x25519mlkem768]}
     end
 
-    test "reads the application configuration" do
-      Application.put_env(:elixir_make, :pqc, :only)
-      Application.put_env(:elixir_make, :pqc_groups, [:secp384r1mlkem1024, :x25519mlkem768])
+    test "reads config :elixir_make, :pqc" do
+      Application.put_env(:elixir_make, :pqc,
+        mode: :only,
+        groups: [:secp384r1mlkem1024, :x25519mlkem768]
+      )
 
-      assert Httpc.pqc_config() == {:ok, :only, [:secp384r1mlkem1024, :x25519mlkem768]}
+      assert Httpc.pqc_config() == {:only, [:secp384r1mlkem1024, :x25519mlkem768]}
+
+      Application.put_env(:elixir_make, :pqc, mode: :off)
+      assert Httpc.pqc_config() == {:off, [:x25519mlkem768]}
     end
 
     test "gives the environment variables precedence" do
-      Application.put_env(:elixir_make, :pqc, :only)
-      Application.put_env(:elixir_make, :pqc_groups, [:mlkem1024])
+      Application.put_env(:elixir_make, :pqc, mode: :only, groups: [:mlkem1024])
       System.put_env("ELIXIR_MAKE_PQC", "off")
-      System.put_env("ELIXIR_MAKE_PQC_GROUPS", " SECP384R1MLKEM1024, x25519mlkem768,")
+      System.put_env("ELIXIR_MAKE_PQC_GROUPS", "secp384r1mlkem1024, x25519mlkem768")
 
-      assert Httpc.pqc_config() == {:ok, :off, [:secp384r1mlkem1024, :x25519mlkem768]}
+      assert Httpc.pqc_config() == {:off, [:secp384r1mlkem1024, :x25519mlkem768]}
     end
 
     test "treats empty environment variables as unset" do
       System.put_env("ELIXIR_MAKE_PQC", "")
       System.put_env("ELIXIR_MAKE_PQC_GROUPS", "")
 
-      assert Httpc.pqc_config() == {:ok, :prefer, [:x25519mlkem768]}
+      assert Httpc.pqc_config() == {:prefer, [:x25519mlkem768]}
     end
 
-    test "rejects unknown modes instead of falling back" do
+    test "raises on a config that is not a keyword list with :mode and :groups" do
+      for config <- [:only, [mode: :only, group: [:mlkem1024]]] do
+        Application.put_env(:elixir_make, :pqc, config)
+
+        assert_raise Mix.Error,
+                     ~r/^Expected config :elixir_make, :pqc to be a keyword list/,
+                     fn ->
+                       Httpc.pqc_config()
+                     end
+      end
+    end
+
+    test "raises on unknown modes" do
+      Application.put_env(:elixir_make, :pqc, mode: true)
+      assert_raise Mix.Error, ~r/to be :prefer, :only or :off, got: true$/, &Httpc.pqc_config/0
+
       System.put_env("ELIXIR_MAKE_PQC", "onyl")
-      assert {:error, "invalid post-quantum TLS mode \"onyl\"" <> _} = Httpc.pqc_config()
-
-      System.delete_env("ELIXIR_MAKE_PQC")
-      Application.put_env(:elixir_make, :pqc, true)
-      assert {:error, "invalid post-quantum TLS mode true" <> _} = Httpc.pqc_config()
+      assert_raise Mix.Error, ~r/to be :prefer, :only or :off, got: :onyl$/, &Httpc.pqc_config/0
     end
 
-    test "rejects groups that are not post-quantum" do
+    test "raises on groups that are not post-quantum" do
       System.put_env("ELIXIR_MAKE_PQC_GROUPS", "x25519mlkem768,x25519")
-      assert {:error, "invalid post-quantum TLS groups" <> _} = Httpc.pqc_config()
-
-      System.put_env("ELIXIR_MAKE_PQC_GROUPS", ",")
-      assert {:error, "invalid post-quantum TLS groups []" <> _} = Httpc.pqc_config()
+      assert_raise Mix.Error, ~r/got: \[:x25519mlkem768, :x25519\]$/, &Httpc.pqc_config/0
 
       System.delete_env("ELIXIR_MAKE_PQC_GROUPS")
-      Application.put_env(:elixir_make, :pqc_groups, :x25519mlkem768)
-      assert {:error, "invalid post-quantum TLS groups" <> _} = Httpc.pqc_config()
+
+      for groups <- [[], :x25519mlkem768] do
+        Application.put_env(:elixir_make, :pqc, groups: groups)
+        assert_raise Mix.Error, ~r/got: #{Regex.escape(inspect(groups))}$/, &Httpc.pqc_config/0
+      end
     end
   end
 

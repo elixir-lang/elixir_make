@@ -87,29 +87,29 @@ defmodule Mix.Tasks.Compile.ElixirMake do
   ## Post-quantum TLS for downloads
 
   The default downloader prefers the hybrid post-quantum key exchange
-  `x25519mlkem768` whenever the `:ssl` application and the crypto library it
-  is linked against support it (Erlang/OTP 28.3+ with OpenSSL 3.5+), and
-  falls back to classical key exchange with servers that do not support it.
-  Users can change this with the `ELIXIR_MAKE_PQC` environment variable or
-  the following application configuration, the environment variable taking
-  precedence:
+  `x25519mlkem768` when Erlang/OTP supports it, which requires Erlang/OTP
+  28.3+ with `:crypto` linked against OpenSSL 3.5+, and falls back to
+  classical key exchange with servers that do not support it. Users can
+  configure it with:
 
-      config :elixir_make, :pqc, :only
+      config :elixir_make, :pqc, mode: :only, groups: [:secp384r1mlkem1024, :x25519mlkem768]
+
+  The `:mode` is one of:
 
     * `:prefer` - the default, as described above
 
     * `:only` - downloads only over TLS 1.3 with post-quantum key exchange,
-      and only from https URLs, including redirects. Downloads fail if the
-      local system or any server along the way does not support it
+      and only from https URLs, including redirects. If the local system or
+      any server along the way does not support it, the download fails and
+      the library is compiled from source
 
     * `:off` - leaves the key exchange to the Erlang/OTP defaults
 
-  The post-quantum groups default to `x25519mlkem768` and can be changed
-  with `ELIXIR_MAKE_PQC_GROUPS` (comma-separated) or:
-
-      config :elixir_make, :pqc_groups, [:secp384r1mlkem1024, :x25519mlkem768]
-
-  These settings do not apply to a custom `:make_precompiler_downloader`.
+  The `:groups` are the post-quantum groups to use, in order of preference,
+  and default to `[:x25519mlkem768]`. The `ELIXIR_MAKE_PQC` and
+  `ELIXIR_MAKE_PQC_GROUPS` (comma-separated) environment variables take
+  precedence over `:mode` and `:groups` respectively. These settings do not
+  apply to a custom `:make_precompiler_downloader`.
 
   ## Default environment variables
 
