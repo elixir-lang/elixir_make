@@ -40,16 +40,6 @@ defmodule ElixirMake.Downloader.HttpcTest do
     tls13: true
   }
 
-  setup_all do
-    # Mix prunes the code paths of applications elixir_make does not depend on
-    if function_exported?(Mix, :ensure_application!, 1) do
-      Enum.each([:inets, :ssl], &apply(Mix, :ensure_application!, [&1]))
-    end
-
-    {:ok, _} = Application.ensure_all_started(:ssl)
-    :ok
-  end
-
   setup do
     on_exit(&clear_pqc_config/0)
     clear_pqc_config()
@@ -190,5 +180,78 @@ defmodule ElixirMake.Downloader.HttpcTest do
       assert {:error, message} = Httpc.download("http://localhost:1/my_app-nif.tar.gz")
       assert message =~ "post-quantum TLS is required (pqc: :only)"
     end
+  end
+
+  describe "TLS handshakes" do
+    @describetag :pqc
+
+    setup do
+      conf = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+
+      %{server_config: server_config} =
+        :public_key.pkix_test_data(%{
+          server_chain: %{root: conf, intermediates: [], peer: conf},
+          client_chain: %{root: conf, intermediates: [], peer: conf}
+        })
+
+      %{cert: Keyword.take(server_config, [:cert, :key])}
+    end
+
+    test "only never falls back to classical key exchange or TLS 1.2", %{cert: cert} do
+      {:ok, only} = Httpc.pqc_ssl_options(:only, [:x25519mlkem768], Httpc.tls_capabilities())
+
+      for server <- [
+            [versions: [:"tlsv1.3"], supported_groups: [:x25519, :secp256r1]],
+            [versions: [:"tlsv1.3", :"tlsv1.2"], supported_groups: [:x25519]],
+            [versions: [:"tlsv1.2"]],
+            [versions: [:"tlsv1.3"], supported_groups: [:secp384r1mlkem1024]]
+          ] do
+        assert {:error, {:tls_alert, _}} = handshake(only, server ++ cert)
+      end
+
+      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768, :x25519]]
+      assert handshake(only, server ++ cert) == {:ok, :"tlsv1.3", :x25519mlkem768}
+    end
+
+    test "prefer negotiates x25519mlkem768 and still reaches classical servers", %{cert: cert} do
+      {:ok, prefer} =
+        Httpc.pqc_ssl_options(:prefer, [:x25519mlkem768], Httpc.tls_capabilities())
+
+      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768, :x25519]]
+      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3", :x25519mlkem768}
+
+      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519]]
+      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3", :x25519}
+
+      assert {:ok, :"tlsv1.2", _} = handshake(prefer, [versions: [:"tlsv1.2"]] ++ cert)
+    end
+  end
+
+  defp handshake(client_options, server_options) do
+    {:ok, listen} = :ssl.listen(0, [active: false, log_level: :none] ++ server_options)
+    {:ok, {_, port}} = :ssl.sockname(listen)
+
+    server =
+      Task.async(fn ->
+        {:ok, socket} = :ssl.transport_accept(listen, 5000)
+        :ssl.handshake(socket, 5000)
+      end)
+
+    client_options = [active: false, verify: :verify_none, log_level: :none] ++ client_options
+
+    result =
+      case :ssl.connect(~c"localhost", port, client_options, 5000) do
+        {:ok, socket} ->
+          {:ok, info} = :ssl.connection_information(socket, [:protocol, :selected_group])
+          :ssl.close(socket)
+          {:ok, info[:protocol], info[:selected_group]}
+
+        error ->
+          error
+      end
+
+    Task.await(server)
+    :ssl.close(listen)
+    result
   end
 end
