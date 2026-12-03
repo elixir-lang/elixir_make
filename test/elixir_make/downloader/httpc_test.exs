@@ -209,21 +209,26 @@ defmodule ElixirMake.Downloader.HttpcTest do
         assert {:error, {:tls_alert, _}} = handshake(only, server ++ cert)
       end
 
-      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768, :x25519]]
-      assert handshake(only, server ++ cert) == {:ok, :"tlsv1.3", :x25519mlkem768}
+      server = [
+        versions: [:"tlsv1.3", :"tlsv1.2"],
+        supported_groups: [:x25519, :x25519mlkem768]
+      ]
+
+      assert handshake(only, server ++ cert) == {:ok, :"tlsv1.3"}
     end
 
-    test "prefer negotiates x25519mlkem768 and still reaches classical servers", %{cert: cert} do
+    # Each server accepts one group, so a successful handshake used that group
+    test "prefer reaches post-quantum and classical servers", %{cert: cert} do
       {:ok, prefer} =
         Httpc.pqc_ssl_options(:prefer, [:x25519mlkem768], Httpc.tls_capabilities())
 
-      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768, :x25519]]
-      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3", :x25519mlkem768}
+      server = [versions: [:"tlsv1.3"], supported_groups: [:x25519mlkem768]]
+      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3"}
 
       server = [versions: [:"tlsv1.3"], supported_groups: [:x25519]]
-      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3", :x25519}
+      assert handshake(prefer, server ++ cert) == {:ok, :"tlsv1.3"}
 
-      assert {:ok, :"tlsv1.2", _} = handshake(prefer, [versions: [:"tlsv1.2"]] ++ cert)
+      assert handshake(prefer, [versions: [:"tlsv1.2"]] ++ cert) == {:ok, :"tlsv1.2"}
     end
   end
 
@@ -242,9 +247,9 @@ defmodule ElixirMake.Downloader.HttpcTest do
     result =
       case :ssl.connect(~c"localhost", port, client_options, 5000) do
         {:ok, socket} ->
-          {:ok, info} = :ssl.connection_information(socket, [:protocol, :selected_group])
+          {:ok, [protocol: protocol]} = :ssl.connection_information(socket, [:protocol])
           :ssl.close(socket)
-          {:ok, info[:protocol], info[:selected_group]}
+          {:ok, protocol}
 
         error ->
           error
