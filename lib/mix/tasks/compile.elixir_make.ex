@@ -84,6 +84,33 @@ defmodule Mix.Tasks.Compile.ElixirMake do
 
   See [the Precompilation guide](PRECOMPILATION_GUIDE.md) for more information.
 
+  ## Post-quantum TLS for downloads
+
+  The default downloader prefers the hybrid post-quantum key exchange
+  `x25519mlkem768` when Erlang/OTP supports it, which requires Erlang/OTP
+  28.3+ with `:crypto` linked against OpenSSL 3.5+, and falls back to
+  classical key exchange with servers that do not support it. Users can
+  configure it with:
+
+      config :elixir_make, :pqc, mode: :only, groups: [:secp384r1mlkem1024, :x25519mlkem768]
+
+  The `:mode` is one of:
+
+    * `:prefer` - the default, as described above
+
+    * `:only` - downloads only over TLS 1.3 with post-quantum key exchange,
+      and only from https URLs, including redirects. If the local system or
+      any server along the way does not support it, the download fails and
+      the library is compiled from source
+
+    * `:off` - leaves the key exchange to the Erlang/OTP defaults
+
+  The `:groups` are the post-quantum groups to use, in order of preference,
+  and default to `[:x25519mlkem768]`. The `ELIXIR_MAKE_PQC` and
+  `ELIXIR_MAKE_PQC_GROUPS` (comma-separated) environment variables take
+  precedence over `:mode` and `:groups` respectively. These settings do not
+  apply to a custom `:make_precompiler_downloader`.
+
   ## Default environment variables
 
   There are also several default environment variables set:
