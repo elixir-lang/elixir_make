@@ -163,7 +163,8 @@ defmodule ElixirMake.Downloader.HttpcTest do
     test "fails when none of the groups is supported" do
       for capabilities <- [@no_mlkem, @plain_mlkem_only] do
         assert {:error, message} = Httpc.pqc_ssl_options(:only, [:x25519mlkem768], capabilities)
-        assert message =~ "Erlang/OTP 28.3+ with crypto linked against OpenSSL 3.5+"
+        assert message =~ "supports none of [:x25519mlkem768]"
+        assert message =~ "(Erlang/OTP 28.3+ with OpenSSL 3.5+ is required)"
       end
     end
   end

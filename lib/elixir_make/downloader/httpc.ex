@@ -25,7 +25,7 @@ defmodule ElixirMake.Downloader.Httpc do
 
     {mode, groups} = pqc_config()
 
-    with {:ok, pqc_options} <- pqc_ssl_options(mode, groups, tls_capabilities()) do
+    with {:ok, pqc_options} <- pqc_ssl_options(mode, groups, ssl_capabilities()) do
       profile = httpc_profile(mode)
       set_proxies(profile)
 
@@ -94,54 +94,43 @@ defmodule ElixirMake.Downloader.Httpc do
     end
   end
 
-  @doc false
-  def tls_capabilities do
-    # Mix may prune :ssl from the code path, plain http downloads still work then
-    if Code.ensure_loaded?(:ssl) do
-      %{
-        available: :ssl.groups(),
-        default: :ssl.groups(:default),
-        tls13: :"tlsv1.3" in Keyword.get(:ssl.versions(), :supported, [])
-      }
-    else
-      %{available: [], default: [], tls13: false}
-    end
+  defp ssl_capabilities do
+    %{
+      available: :ssl.groups(),
+      default: :ssl.groups(:default),
+      tls13: :"tlsv1.3" in :ssl.versions()[:supported]
+    }
   end
 
   @doc false
   def pqc_ssl_options(:off, _groups, _capabilities), do: {:ok, []}
 
-  def pqc_ssl_options(:prefer, groups, %{available: available, default: default, tls13: tls13?}) do
+  def pqc_ssl_options(:prefer, groups, %{available: available, default: default, tls13: true}) do
     case Enum.filter(groups, &(&1 in available)) do
-      supported when supported != [] and tls13? ->
-        {:ok, [supported_groups: supported ++ (default -- supported)]}
-
-      _ ->
-        {:ok, []}
+      [] -> {:ok, []}
+      supported -> {:ok, [supported_groups: supported ++ (default -- supported)]}
     end
   end
+
+  # ssl rejects supported_groups when TLS 1.3 is disabled
+  def pqc_ssl_options(:prefer, _groups, %{tls13: false}), do: {:ok, []}
 
   def pqc_ssl_options(:only, groups, %{available: available}) do
     case Enum.filter(groups, &(&1 in available)) do
       [] ->
+        [{_name, _version, crypto_library} | _] = :crypto.info_lib()
+
         {:error,
-         "post-quantum TLS is required (pqc: :only), but this Erlang/OTP supports none of " <>
-           "#{inspect(groups)}. It needs Erlang/OTP 28.3+ with crypto linked against " <>
-           "OpenSSL 3.5+ (found Erlang/OTP #{System.otp_release()}, #{crypto_library()})"}
+         "the post-quantum TLS mode is :only, but Erlang/OTP #{System.otp_release()} with " <>
+           "#{crypto_library} supports none of #{inspect(groups)} " <>
+           "(Erlang/OTP 28.3+ with OpenSSL 3.5+ is required)"}
 
       supported ->
         {:ok, [versions: [:"tlsv1.3"], supported_groups: supported]}
     end
   end
 
-  defp crypto_library do
-    case :crypto.info_lib() do
-      [{_name, _version, description} | _] -> description
-      _ -> "unknown crypto library"
-    end
-  end
-
-  # The default profile may hold keep-alive connections opened with other TLS options
+  # The default profile may reuse a keep-alive connection opened with other TLS options
   defp httpc_profile(:only) do
     case :inets.start(:httpc, profile: @pqc_only_profile) do
       {:ok, _pid} -> @pqc_only_profile
@@ -166,9 +155,9 @@ defmodule ElixirMake.Downloader.Httpc do
     end
   end
 
-  # httpc's autoredirect would follow a redirect to plain http
+  # httpc's autoredirect follows redirects to plain http
   defp fetch(url, :only, ssl_options, profile) do
-    fetch_https_only(url, [ssl: ssl_options, autoredirect: false], profile, @max_redirects)
+    fetch_https_only(url, ssl_options, profile, @max_redirects)
   end
 
   defp fetch(url, _mode, ssl_options, profile) do
@@ -177,43 +166,37 @@ defmodule ElixirMake.Downloader.Httpc do
     |> handle_response(url)
   end
 
-  defp fetch_https_only(url, http_options, profile, redirects_left) do
+  defp fetch_https_only(url, ssl_options, profile, redirects_left) do
     if URI.parse(url).scheme == "https" do
-      response = request(url, http_options, profile)
+      case request(url, [ssl: ssl_options, autoredirect: false], profile) do
+        {:ok, {{_, status, _}, headers, _body}} = response
+        when status in @redirect_statuses and redirects_left > 0 ->
+          case List.keyfind(headers, ~c"location", 0) do
+            {_, location} ->
+              url
+              |> URI.merge(List.to_string(location))
+              |> URI.to_string()
+              |> fetch_https_only(ssl_options, profile, redirects_left - 1)
 
-      case {redirect_location(response), response} do
-        {location, _} when is_binary(location) and redirects_left > 0 ->
-          url
-          |> URI.merge(location)
-          |> URI.to_string()
-          |> fetch_https_only(http_options, profile, redirects_left - 1)
+            nil ->
+              handle_response(response, url)
+          end
 
-        {_, {:error, _}} ->
-          groups = http_options[:ssl][:supported_groups]
-
+        {:error, _} = error ->
           {:error,
-           "couldn't fetch NIF from #{url}: #{inspect(response)}. Post-quantum TLS is " <>
-             "required (pqc: :only), the server must support one of #{inspect(groups)}"}
+           "couldn't fetch NIF from #{url}: #{inspect(error)}. The post-quantum TLS mode " <>
+             "is :only, so the server must support one of " <>
+             inspect(ssl_options[:supported_groups])}
 
-        _ ->
+        response ->
           handle_response(response, url)
       end
     else
       {:error,
-       "refusing to fetch NIF from #{url}: post-quantum TLS is required (pqc: :only), " <>
+       "refusing to fetch NIF from #{url}: the post-quantum TLS mode is :only, " <>
          "so only https URLs are allowed"}
     end
   end
-
-  defp redirect_location({:ok, {{_, status, _}, headers, _body}})
-       when status in @redirect_statuses do
-    case List.keyfind(headers, ~c"location", 0) do
-      {_, location} -> List.to_string(location)
-      nil -> nil
-    end
-  end
-
-  defp redirect_location(_response), do: nil
 
   defp request(url, http_options, profile) do
     options = [body_format: :binary, max_header_size: 65_536]
